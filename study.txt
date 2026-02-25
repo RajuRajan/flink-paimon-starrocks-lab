@@ -1,0 +1,146 @@
+  # Open Flink SQL Client
+  docker exec -it flink-jobmanager ./bin/sql-client.sh
+
+  Then run the tutorial in the SQL client (see README.md for full steps):
+
+  -- Create Paimon catalog
+  CREATE CATALOG paimon_catalog WITH (
+      'type' = 'paimon',
+      'warehouse' = 'file:///opt/flink/paimon-warehouse'
+  );
+
+  USE CATALOG paimon_catalog;
+  CREATE DATABASE analytics;
+  USE analytics;
+
+  -- Create L1 dedup table (for COUNT DISTINCT)
+  CREATE TABLE active_devices_dedup (
+      event_date STRING,
+      school_id BIGINT,
+      device_id STRING,
+      PRIMARY KEY (event_date, school_id, device_id) NOT ENFORCED
+  ) WITH (
+      'merge-engine' = 'deduplicate',
+      'deletion-vectors.enabled' = 'true'
+  );
+
+  -- Create L2 aggregation table (for SUM/COUNT)
+  CREATE TABLE orders_daily_stats (
+      event_date STRING,
+      school_id BIGINT,
+      total_orders BIGINT,
+      total_revenue DECIMAL(10,2),
+      PRIMARY KEY (event_date, school_id) NOT ENFORCED
+  ) WITH (
+      'merge-engine' = 'aggregation',
+      'fields.total_orders.aggregate-function' = 'sum',
+      'fields.total_revenue.aggregate-function' = 'sum'
+  );
+
+  Files Created
+
+  flink-paimon-starrocks-lab/
+  ├── docker-compose.yml           # Flink cluster
+  ├── Dockerfile                   # Flink + Paimon connector
+  ├── sql/                         # Tutorial SQL files
+  │   ├── 01-create-paimon-catalog.sql
+  │   ├── 02-create-l1-tables.sql
+  │   ├── 03-create-l2-tables.sql
+  │   └── ...
+  └── README.md                    # Full tutorial
+
+  Key Concepts to Learn
+
+  1. L1 (deduplicate) - PK includes distinct column → COUNT(*) = COUNT DISTINCT
+  2. L2 (aggregation) - Paimon accumulates SUM/COUNT, zero Flink state
+  3. Deletion vectors - Fast reads without compaction wait
+  4. External catalog - StarRocks reads Paimon directly (no sync jobs)
+
+  Open http://localhost:8081 to see the Flink Dashboard.
+
+
+  -------------------------------------------------------------------
+
+Step-by-Step Demo
+
+  Run these in Flink SQL client:
+
+  -- ============================================
+  -- STEP 1: Create a data source (simulates events)
+  -- ============================================
+  USE CATALOG default_catalog;
+  USE default_database;
+
+  CREATE TABLE event_source (
+      event_id STRING,
+      school_id BIGINT,
+      user_id BIGINT,
+      device_id STRING,
+      amount DECIMAL(10,2),
+      event_timestamp AS CURRENT_TIMESTAMP
+  ) WITH (
+      'connector' = 'datagen',
+      'rows-per-second' = '5',
+      'fields.event_id.length' = '8',
+      'fields.school_id.min' = '1',
+      'fields.school_id.max' = '3',
+      'fields.user_id.min' = '1',
+      'fields.user_id.max' = '10',
+      'fields.device_id.length' = '4',
+      'fields.amount.min' = '100',
+      'fields.amount.max' = '500'
+  );
+
+  -- Preview the source data
+  SET 'sql-client.execution.result-mode' = 'tableau';
+  SELECT * FROM event_source LIMIT 10;
+
+  -- ============================================
+  -- STEP 2: Insert into L1 (dedup table)
+  -- This runs as a STREAMING job - keeps running!
+  -- ============================================
+  INSERT INTO paimon_catalog.analytics.active_devices_dedup
+  SELECT
+      DATE_FORMAT(event_timestamp, 'yyyy-MM-dd') AS event_date,
+      school_id,
+      device_id
+  FROM default_catalog.default_database.event_source;
+
+  -- Press Ctrl+C after ~30 seconds to stop
+
+  -- ============================================
+  -- STEP 3: Insert into L2 (aggregation table)
+  -- Run this in a NEW SQL client session or after stopping Step 2
+  -- ============================================
+  INSERT INTO paimon_catalog.analytics.orders_daily_stats
+  SELECT
+      DATE_FORMAT(event_timestamp, 'yyyy-MM-dd') AS event_date,
+      school_id,
+      CAST(1 AS BIGINT) AS total_orders,      -- Each event = 1 order
+      amount AS total_revenue                  -- Paimon will SUM this
+  FROM default_catalog.default_database.event_source;
+
+  -- Press Ctrl+C after ~30 seconds to stop
+
+  -- ============================================
+  -- STEP 4: Query the results (BATCH mode)
+  -- ============================================
+  SET 'execution.runtime-mode' = 'batch';
+
+  -- L1: See deduplicated devices
+  -- Notice: same device_id appears only ONCE per school per day
+  SELECT * FROM paimon_catalog.analytics.active_devices_dedup LIMIT 20;
+
+  -- L1: COUNT DISTINCT pattern
+  -- COUNT(*) on dedup table = COUNT DISTINCT device_id
+  SELECT
+      event_date,
+      school_id,
+      COUNT(*) AS unique_devices
+  FROM paimon_catalog.analytics.active_devices_dedup
+  GROUP BY event_date, school_id;
+
+  -- L2: See aggregated stats
+  -- Notice: Paimon has SUMMED the values per (event_date, school_id)
+  SELECT * FROM paimon_catalog.analytics.orders_daily_stats;
+

@@ -1,0 +1,57 @@
+services:
+  # ============================================
+  # FLINK CLUSTER (Stream Processing)
+  # Matches production: Flink 1.19.1 + Paimon 1.3.1 + StarRocks connector 1.2.14
+  # ============================================
+  jobmanager:
+    build: .
+    container_name: flink-jobmanager
+    hostname: jobmanager
+    ports:
+      - "8081:8081"   # Flink Web UI
+    command: jobmanager
+    volumes:
+      - ./logs/flink:/opt/flink/temp
+      - ./paimon-warehouse:/opt/flink/paimon-warehouse
+      - ./sql:/opt/flink/sql
+      - ./v3:/opt/flink/v3
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        state.backend: hashmap
+        state.checkpoints.dir: file:///opt/flink/temp/checkpoints
+        state.savepoints.dir: file:///opt/flink/temp/savepoints
+        execution.checkpointing.interval: 60000
+        execution.checkpointing.mode: EXACTLY_ONCE
+        web.submit.enable: true
+        web.cancel.enable: true
+    networks:
+      - analytics-network
+
+  taskmanager:
+    build: .
+    container_name: flink-taskmanager
+    hostname: taskmanager
+    depends_on:
+      - jobmanager
+    command: taskmanager
+    volumes:
+      - ./logs/flink:/opt/flink/temp
+      - ./paimon-warehouse:/opt/flink/paimon-warehouse
+      - ./sql:/opt/flink/sql
+      - ./v3:/opt/flink/v3
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        taskmanager.memory.process.size: 2g
+        state.backend: hashmap
+        state.checkpoints.dir: file:///opt/flink/temp/checkpoints
+    networks:
+      - analytics-network
+
+networks:
+  analytics-network:
+    driver: bridge

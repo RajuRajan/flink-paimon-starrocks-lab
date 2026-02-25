@@ -1,0 +1,7 @@
+# Data directories
+paimon-warehouse/
+starrocks/
+
+# Logs and settings
+.setting/
+.claude/
